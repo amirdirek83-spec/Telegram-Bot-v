@@ -1,0 +1,640 @@
+import asyncio
+import logging
+import random
+import re
+import sqlite3
+from aiogram import Bot, Dispatcher, types, Router, F
+from aiogram.filters import Command
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from datetime import datetime
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+BOT_TOKEN = "8350402153:AAGTLbqU072zvOKctuzFoVArtHLfn4HgMEk"
+GROUP_ID = -3090615631  # ID вашей группы (отрицательное число)
+TOPIC_ID = 989  # ID темы для логов
+
+bot = Bot(token=BOT_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+router = Router()
+dp.include_router(router)
+
+matchmaking_queue = []
+active_matches = {}
+user_states = {}
+queue_notifications = {}
+
+MODES_AND_MAPS = {
+    "💎 Гемы": ["Роковая шахта", "Кристальная Аркада", "Вжух Вжух"],
+    "⚽ Бравл бол": ["Трипл - дриблинг", "Пинбол", "Зловредные Поля"],
+    "🥊 Нокаут": ["В чистом поле", "Живописный Утёс", "Ущелье Золотой руки"],
+    "🛡️ Зона": ["Открыто!", "Огненное кольцо", "Муравьиные бега"]
+}
+
+class Registration(StatesGroup):
+    waiting_for_bs_tag = State()
+
+def init_db():
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            telegram_id INTEGER UNIQUE,
+            username TEXT,
+            bs_tag TEXT UNIQUE,
+            elo INTEGER DEFAULT 1000,
+            wins INTEGER DEFAULT 0,
+            losses INTEGER DEFAULT 0,
+            registered_at TIMESTAMP
+        )''')
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS match_logs (
+            id INTEGER PRIMARY KEY,
+            match_id INTEGER,
+            team1_players TEXT,
+            team2_players TEXT,
+            selected_maps TEXT,
+            winner_team INTEGER,
+            created_at TIMESTAMP
+        )''')
+        conn.commit()
+        conn.close()
+        logger.info("База данных инициализирована")
+    except Exception as e:
+        logger.error(f"Ошибка инициализации БД: {e}")
+
+def get_user(telegram_id):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM users WHERE telegram_id = ?', (telegram_id,))
+        user = cursor.fetchone()
+        conn.close()
+        return user
+    except Exception as e:
+        logger.error(f"Ошибка получения пользователя: {e}")
+        return None
+
+def register_user(telegram_id, username, bs_tag):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('''
+        INSERT INTO users (telegram_id, username, bs_tag, registered_at)
+        VALUES (?, ?, ?, ?)
+        ''', (telegram_id, username, bs_tag, datetime.now()))
+        conn.commit()
+        conn.close()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+    except Exception as e:
+        logger.error(f"Ошибка регистрации пользователя: {e}")
+        return False
+
+def update_user_stats(winner_ids, loser_ids):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        for user_id in winner_ids:
+            cursor.execute('UPDATE users SET wins = wins + 1, elo = elo + 25 WHERE telegram_id = ?', (user_id,))
+        for user_id in loser_ids:
+            cursor.execute('UPDATE users SET losses = losses + 1, elo = elo - 15 WHERE telegram_id = ?', (user_id,))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        logger.error(f"Ошибка обновления статистики: {e}")
+        return False
+
+def validate_bs_tag(tag):
+    try:
+        if not re.match(r'^#[A-Z0-9]{2,9}$', tag): 
+            return False
+        allowed_chars = set('0289PYLQGRJCUV')
+        return all(char.upper() in allowed_chars for char in tag[1:])
+    except:
+        return False
+
+async def send_to_group_topic(message_text):
+    try:
+        await bot.send_message(
+            chat_id=GROUP_ID,
+            message_thread_id=TOPIC_ID,
+            text=message_text,
+            parse_mode="HTML"
+        )
+        logger.info("Сообщение отправлено в тему группы")
+    except Exception as e:
+        logger.error(f"Ошибка отправки в тему группы: {e}")
+
+async def log_match_to_db(match_id, team1_players, team2_players, selected_maps, winner_team):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('''
+        INSERT INTO match_logs (match_id, team1_players, team2_players, selected_maps, winner_team, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ''', (match_id, str(team1_players), str(team2_players), str(selected_maps), winner_team, datetime.now()))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения лога матча: {e}")
+
+async def create_match_log(match_id, winner_team):
+    try:
+        if match_id not in active_matches:
+            return
+        match = active_matches[match_id]
+        team1_players = []
+        team2_players = []
+        for player in match['players']:
+            if player['team'] == 1:
+                team1_players.append(f"@{player['username']}")
+            else:
+                team2_players.append(f"@{player['username']}")
+        log_text = f"🎮 <b>ЛОГ МАТЧА #{match_id}</b>\n\n"
+        log_text += f"🏆 <b>Победитель:</b> {'🔵 Синяя команда' if winner_team == 1 else '🔴 Красная команда'}\n\n"
+        log_text += f"🔵 <b>Синяя команда:</b>\n"
+        for player in team1_players:
+            log_text += f"   👤 {player}\n"
+        log_text += f"\n🔴 <b>Красная команда:</b>\n"
+        for player in team2_players:
+            log_text += f"   👤 {player}\n"
+        log_text += f"\n🗺️ <b>Карты:</b>\n"
+        for map_name in match['selected_maps']:
+            log_text += f"   • {map_name}\n"
+        log_text += f"\n📊 <b>Начисление ELO:</b>\n"
+        log_text += f"   Победители: +25 ELO\n"
+        log_text += f"   Проигравшие: -15 ELO\n"
+        log_text += f"\n⏰ <b>Время матча:</b> {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+        await send_to_group_topic(log_text)
+        await log_match_to_db(match_id, team1_players, team2_players, match['selected_maps'], winner_team)
+    except Exception as e:
+        logger.error(f"Ошибка создания лога матча: {e}")
+
+@router.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    try:
+        user = get_user(message.from_user.id)
+        if user:
+            kb = types.ReplyKeyboardMarkup(keyboard=[
+                [types.KeyboardButton(text="Найти матч 🎮")],
+                [types.KeyboardButton(text="Выйти из очереди ❌")],
+                [types.KeyboardButton(text="Мой профиль 👤")],
+                [types.KeyboardButton(text="Топ игроков 🏆")]
+            ], resize_keyboard=True)
+            await message.answer("🔹 Добро пожаловать в Brawl Faceit! 🔹", reply_markup=kb)
+        else:
+            await message.answer("🎮 Для регистрации введите ваш тэг Brawl Stars (например: #ABCDEFGH):")
+            await state.set_state(Registration.waiting_for_bs_tag)
+    except Exception as e:
+        logger.error(f"Ошибка в команде start: {e}")
+
+@router.message(Registration.waiting_for_bs_tag)
+async def process_bs_tag(message: types.Message, state: FSMContext):
+    try:
+        bs_tag = message.text.strip().upper()
+        if not validate_bs_tag(bs_tag):
+            await message.answer("❌ Неверный формат тега! Пример: #ABCDEFGH")
+            return
+        if register_user(message.from_user.id, message.from_user.username or message.from_user.first_name, bs_tag):
+            await message.answer("✅ Регистрация завершена!")
+            await state.clear()
+            kb = types.ReplyKeyboardMarkup(keyboard=[
+                [types.KeyboardButton(text="Найти матч 🎮")],
+                [types.KeyboardButton(text="Выйти из очереди ❌")],
+                [types.KeyboardButton(text="Мой профиль 👤")],
+                [types.KeyboardButton(text="Топ игроков 🏆")]
+            ], resize_keyboard=True)
+            await message.answer("Выберите действие:", reply_markup=kb)
+        else:
+            await message.answer("❌ Этот тэг уже зарегистрирован. Введите другой:")
+    except Exception as e:
+        logger.error(f"Ошибка обработки тега: {e}")
+
+@router.message(F.text == "Мой профиль 👤")
+async def my_profile(message: types.Message):
+    try:
+        user = get_user(message.from_user.id)
+        if user:
+            user_id, telegram_id, username, bs_tag, elo, wins, losses, registered_at = user
+            win_rate = (wins / (wins + losses)) * 100 if (wins + losses) > 0 else 0
+            if elo >= 2000:
+                rank = "🐉 Про мастер"
+            elif elo >= 1900:
+                rank = "👹 Монстр"
+            elif elo >= 1700:
+                rank = "🦁 Платиновый зверь"
+            elif elo >= 1500:
+                rank = "🥈 Серебро"
+            else:
+                rank = "🥉 Бронза"
+            profile_text = f"""
+👤 <b>ВАШ ПРОФИЛЬ</b>
+🎮 <b>Тэг:</b> <code>{bs_tag}</code>
+🏅 <b>Ранг:</b> {rank}
+📊 <b>ELO:</b> {elo}
+✅ <b>Побед:</b> {wins}
+❌ <b>Поражений:</b> {losses}
+📈 <b>Win Rate:</b> {win_rate:.1f}%
+            """
+            await message.answer(profile_text, parse_mode="HTML")
+        else:
+            await message.answer("❌ Вы не зарегистрированы. Напишите /start")
+    except Exception as e:
+        logger.error(f"Ошибка в профиле: {e}")
+        await message.answer("❌ Произошла ошибка при загрузке профиля.")
+
+@router.message(F.text == "Топ игроков 🏆")
+async def top_players(message: types.Message):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT username, bs_tag, elo, wins, losses FROM users ORDER BY elo DESC LIMIT 10')
+        top_users = cursor.fetchall()
+        conn.close()
+        if top_users:
+            top_text = "🏆 <b>ТОП-10 ИГРОКОВ</b>\n\n"
+            for i, (username, bs_tag, elo, wins, losses) in enumerate(top_users, 1):
+                if elo >= 2000:
+                    rank_icon = "🐉"
+                elif elo >= 1900:
+                    rank_icon = "👹"
+                elif elo >= 1700:
+                    rank_icon = "🦁"
+                elif elo >= 1500:
+                    rank_icon = "🥈"
+                else:
+                    rank_icon = "🥉"
+                username_display = f"@{username}" if username else "Без username"
+                top_text += f"{i}. {rank_icon} {username_display}\n"
+                top_text += f"   🎮 <code>{bs_tag}</code> | 📊 <b>{elo}</b> ELO\n"
+                top_text += f"   ✅{wins} ❌{losses}\n\n"
+            await message.answer(top_text, parse_mode="HTML")
+        else:
+            await message.answer("📊 Пока нет данных о игроках")
+    except Exception as e:
+        logger.error(f"Ошибка топа игроков: {e}")
+        await message.answer("❌ Произошла ошибка при загрузке топа игроков.")
+
+@router.message(F.text == "Найти матч 🎮")
+async def find_match(message: types.Message):
+    try:
+        user = get_user(message.from_user.id)
+        if not user:
+            await message.answer("❌ Сначала зарегистрируйтесь через /start")
+            return
+        if message.from_user.id in matchmaking_queue:
+            await message.answer("🔍 Вы уже в очереди поиска...")
+            return
+        matchmaking_queue.append(message.from_user.id)
+        user_states[message.from_user.id] = "in_queue"
+        status_msg = await message.answer(f"🔍 Поиск матча... Игроков в очереди: {len(matchmaking_queue)}/6")
+        queue_notifications[message.from_user.id] = status_msg.message_id
+        if len(matchmaking_queue) >= 6:
+            await create_match()
+    except Exception as e:
+        logger.error(f"Ошибка поиска матча: {e}")
+
+@router.message(F.text == "Выйти из очереди ❌")
+async def leave_queue(message: types.Message):
+    try:
+        if message.from_user.id in matchmaking_queue:
+            matchmaking_queue.remove(message.from_user.id)
+            user_states.pop(message.from_user.id, None)
+            if message.from_user.id in queue_notifications:
+                try:
+                    await bot.delete_message(message.from_user.id, queue_notifications[message.from_user.id])
+                except:
+                    pass
+                queue_notifications.pop(message.from_user.id, None)
+            await message.answer("❌ Вы вышли из очереди поиска")
+        else:
+            await message.answer("❌ Вы не в очереди поиска")
+    except Exception as e:
+        logger.error(f"Ошибка выхода из очереди: {e}")
+
+async def create_match():
+    try:
+        players = matchmaking_queue[:6]
+        for player_id in players:
+            if player_id in matchmaking_queue:
+                matchmaking_queue.remove(player_id)
+            if player_id in queue_notifications:
+                try:
+                    await bot.delete_message(player_id, queue_notifications[player_id])
+                except:
+                    pass
+                queue_notifications.pop(player_id, None)
+            user_states.pop(player_id, None)
+        match_id = random.randint(1000, 9999)
+        active_matches[match_id] = {
+            'players': [],
+            'status': 'draft',
+            'selected_maps': [],
+            'available_modes': list(MODES_AND_MAPS.keys())
+        }
+        for i, player_id in enumerate(players):
+            team = 1 if i < 3 else 2
+            user = get_user(player_id)
+            username = user[2] if user else "Unknown"
+            active_matches[match_id]['players'].append({
+                'user_id': player_id,
+                'team': team,
+                'username': username,
+                'is_captain': False
+            })
+        team1 = [p for p in active_matches[match_id]['players'] if p['team'] == 1]
+        team2 = [p for p in active_matches[match_id]['players'] if p['team'] == 2]
+        captain1 = random.choice(team1)
+        captain2 = random.choice(team2)
+        captain1['is_captain'] = True
+        captain2['is_captain'] = True
+        team1_text = "🔵 <b>Синяя команда:</b>\n"
+        for player in team1:
+            team1_text += f"   {'👑 ' if player['is_captain'] else '👤 '}@{player['username']}\n"
+        team2_text = "🔴 <b>Красная команда:</b>\n"
+        for player in team2:
+            team2_text += f"   {'👑 ' if player['is_captain'] else '👤 '}@{player['username']}\n"
+        for player in active_matches[match_id]['players']:
+            try:
+                await bot.send_message(
+                    player['user_id'],
+                    f"🎉 <b>Матч найден!</b>\n\n{team1_text}\n{team2_text}\n\nОжидайте начала драфта...",
+                    parse_mode="HTML"
+                )
+            except:
+                pass
+        await start_map_selection(match_id)
+    except Exception as e:
+        logger.error(f"Ошибка создания матча: {e}")
+
+async def start_map_selection(match_id):
+    try:
+        match = active_matches[match_id]
+        captains = [p for p in match['players'] if p['is_captain']]
+        first_picker = random.choice(captains)
+        for player in match['players']:
+            try:
+                await bot.send_message(
+                    player['user_id'],
+                    f"🗺️ <b>Начало драфта карт!</b>\n\nПервым выбирает: @{first_picker['username']}",
+                    parse_mode="HTML"
+                )
+            except:
+                pass
+        keyboard = types.ReplyKeyboardMarkup(
+            keyboard=[[types.KeyboardButton(text=f"🎮 {mode}")] for mode in match['available_modes']],
+            resize_keyboard=True
+        )
+        await bot.send_message(
+            first_picker['user_id'], 
+            "🎮 <b>Выберите режим:</b>", 
+            reply_markup=keyboard,
+            parse_mode="HTML"
+        )
+        match['current_picker'] = first_picker['user_id']
+    except Exception as e:
+        logger.error(f"Ошибка начала драфта: {e}")
+
+@router.message(F.text.startswith("🎮 "))
+async def handle_mode_selection(message: types.Message):
+    try:
+        user_id = message.from_user.id
+        mode_name = message.text[2:]
+        for match_id, match in active_matches.items():
+            if match.get('current_picker') == user_id and mode_name in match['available_modes']:
+                selected_map = random.choice(MODES_AND_MAPS[mode_name])
+                match['selected_maps'].append(f"{mode_name} - {selected_map}")
+                match['available_modes'].remove(mode_name)
+                for player in match['players']:
+                    try:
+                        await bot.send_message(
+                            player['user_id'],
+                            f"🗺️ <b>Выбрана карта:</b>\n{mode_name} - {selected_map}\n\nВыбрал: @{message.from_user.username}",
+                            parse_mode="HTML",
+                            reply_markup=types.ReplyKeyboardRemove()
+                        )
+                    except:
+                        pass
+                if len(match['selected_maps']) < 3:
+                    await next_pick(match_id)
+                else:
+                    await finish_draft(match_id)
+                break
+    except Exception as e:
+        logger.error(f"Ошибка выбора режима: {e}")
+
+async def next_pick(match_id):
+    try:
+        match = active_matches[match_id]
+        captains = [p for p in match['players'] if p['is_captain'] and p['user_id'] != match['current_picker']]
+        if captains:
+            next_picker = captains[0]
+            match['current_picker'] = next_picker['user_id']
+            for player in match['players']:
+                try:
+                    await bot.send_message(
+                        player['user_id'],
+                        f"🗺️ <b>Следующий выбор:</b>\n@{next_picker['username']} выбирает режим",
+                        parse_mode="HTML"
+                    )
+                except:
+                    pass
+            keyboard = types.ReplyKeyboardMarkup(
+                keyboard=[[types.KeyboardButton(text=f"🎮 {mode}")] for mode in match['available_modes']],
+                resize_keyboard=True
+            )
+            await bot.send_message(
+                next_picker['user_id'], 
+                "🎮 <b>Ваш ход! Выберите режим:</b>", 
+                reply_markup=keyboard,
+                parse_mode="HTML"
+            )
+    except Exception as e:
+        logger.error(f"Ошибка следующего выбора: {e}")
+
+async def finish_draft(match_id):
+    try:
+        match = active_matches[match_id]
+        maps_text = "\n".join([f"• {map}" for map in match['selected_maps']])
+        captains = [p for p in match['players'] if p['is_captain']]
+        room_creator = random.choice(captains)
+        for player in match['players']:
+            try:
+                await bot.send_message(
+                    player['user_id'],
+                    f"✅ <b>Драфт завершен!</b>\n\n<b>Карты:</b>\n{maps_text}\n\n"
+                    f"🌐 @{room_creator['username']} создает комнату...",
+                    parse_mode="HTML"
+                )
+            except:
+                pass
+        await bot.send_message(
+            room_creator['user_id'],
+            "🌐 <b>Вы создатель комнаты!</b>\n\nСоздайте комнату в Brawl Stars и отправьте ссылку сюда.\n\n"
+            "Формат: https://link.brawlstars.com/invite/gameroom/ru?tag=КОД_КОМНАТЫ",
+            parse_mode="HTML"
+        )
+        match['room_creator'] = room_creator['user_id']
+        match['status'] = 'waiting_room'
+    except Exception as e:
+        logger.error(f"Ошибка завершения драфта: {e}")
+
+@router.message(F.text.contains("link.brawlstars.com"))
+async def handle_room_link(message: types.Message):
+    try:
+        user_id = message.from_user.id
+        room_link = message.text
+        for match_id, match in active_matches.items():
+            if match.get('room_creator') == user_id and match['status'] == 'waiting_room':
+                for player in match['players']:
+                    try:
+                        await bot.send_message(
+                            player['user_id'],
+                            f"🌐 <b>Ссылка на комнату:</b>\n{room_link}\n\nПрисоединяйтесь!",
+                            parse_mode="HTML"
+                        )
+                    except:
+                        pass
+                match['status'] = 'in_game'
+                match['room_link'] = room_link
+                report_kb = types.ReplyKeyboardMarkup(
+                    keyboard=[
+                        [types.KeyboardButton(text="🔵 Синяя команда победила")],
+                        [types.KeyboardButton(text="🔴 Красная команда победила")]
+                    ],
+                    resize_keyboard=True
+                )
+                for player in match['players']:
+                    try:
+                        await bot.send_message(
+                            player['user_id'],
+                            "🎮 <b>Игра началась!</b>\n\nПосле окончания матча нажмите соответствующую кнопку чтобы сообщить результат.",
+                            reply_markup=report_kb,
+                            parse_mode="HTML"
+                        )
+                    except:
+                        pass
+                break
+    except Exception as e:
+        logger.error(f"Ошибка обработки комнаты: {e}")
+
+@router.message(F.text.contains("команда победила"))
+async def handle_match_result(message: types.Message):
+    try:
+        user_id = message.from_user.id
+        winner_team = 1 if "Синяя" in message.text else 2
+        for match_id, match in active_matches.items():
+            if any(p['user_id'] == user_id for p in match['players']) and match['status'] == 'in_game':
+                winners = [p['user_id'] for p in match['players'] if p['team'] == winner_team]
+                losers = [p['user_id'] for p in match['players'] if p['team'] != winner_team]
+                if update_user_stats(winners, losers):
+                    report_text = f"🏆 <b>Матч завершен!</b>\n\n"
+                    report_text += f"Победила {'🔵 Синяя' if winner_team == 1 else '🔴 Красная'} команда!\n\n"
+                    report_text += f"<b>Начисление ELO:</b>\n"
+                    report_text += f"Победители: +25 ELO\n"
+                    report_text += f"Проигравшие: -15 ELO\n\n"
+                    report_text += f"<b>Состав победителей:</b>\n"
+                    for player in match['players']:
+                        if player['team'] == winner_team:
+                            report_text += f"👤 @{player['username']}\n"
+                    report_text += f"\n<b>Состав проигравших:</b>\n"
+                    for player in match['players']:
+                        if player['team'] != winner_team:
+                            report_text += f"👤 @{player['username']}\n"
+                    for player in match['players']:
+                        try:
+                            await bot.send_message(
+                                player['user_id'],
+                                report_text,
+                                parse_mode="HTML",
+                                reply_markup=types.ReplyKeyboardRemove()
+                            )
+                        except:
+                            pass
+                    await create_match_log(match_id, winner_team)
+                else:
+                    for player in match['players']:
+                        try:
+                            await bot.send_message(
+                                player['user_id'],
+                                "❌ Произошла ошибка при обновлении статистики. Обратитесь к администратору.",
+                                reply_markup=types.ReplyKeyboardRemove()
+                            )
+                        except:
+                            pass
+                del active_matches[match_id]
+                break
+    except Exception as e:
+        logger.error(f"Ошибка обработки результата: {e}")
+
+@router.message(Command("last_matches"))
+async def last_matches(message: types.Message):
+    try:
+        conn = sqlite3.connect('brawl_faceit.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT match_id, winner_team, created_at FROM match_logs ORDER BY created_at DESC LIMIT 5')
+        last_matches = cursor.fetchall()
+        conn.close()
+        if last_matches:
+            matches_text = "📊 <b>Последние 5 матчей:</b>\n\n"
+            for match_id, winner_team, created_at in last_matches:
+                winner = "🔵 Синяя" if winner_team == 1 else "🔴 Красная"
+                time = datetime.strptime(created_at, '%Y-%m-%d %H:%M:%S').strftime('%d.%m %H:%M')
+                matches_text += f"🎮 Матч #{match_id}\n"
+                matches_text += f"   Победитель: {winner}\n"
+                matches_text += f"   Время: {time}\n\n"
+            await message.answer(matches_text, parse_mode="HTML")
+        else:
+            await message.answer("📝 Пока нет записей о матчах.")
+    except Exception as e:
+        logger.error(f"Ошибка получения последних матчей: {e}")
+        await message.answer("❌ Произошла ошибка при получении истории матчей.")
+
+@router.message(Command("stats"))
+async def player_stats(message: types.Message):
+    try:
+        user = get_user(message.from_user.id)
+        if user:
+            user_id, telegram_id, username, bs_tag, elo, wins, losses, registered_at = user
+            total_matches = wins + losses
+            win_rate = (wins / total_matches) * 100 if total_matches > 0 else 0
+            stats_text = f"📈 <b>Статистика @{username if username else 'Unknown'}</b>\n\n"
+            stats_text += f"🎮 Тэг: <code>{bs_tag}</code>\n"
+            stats_text += f"📊 ELO: {elo}\n"
+            stats_text += f"✅ Побед: {wins}\n"
+            stats_text += f"❌ Поражений: {losses}\n"
+            stats_text += f"📈 Win Rate: {win_rate:.1f}%\n"
+            stats_text += f"🎯 Всего матчей: {total_matches}"
+            await message.answer(stats_text, parse_mode="HTML")
+        else:
+            await message.answer("❌ Вы не зарегистрированы. Используйте /start")
+    except Exception as e:
+        logger.error(f"Ошибка статистики игрока: {e}")
+
+async def main():
+    try:
+        init_db()
+        logger.info("Бот запускается...")
+        await dp.start_polling(bot)
+    except Exception as e:
+        logger.error(f"Ошибка запуска бота: {e}")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Бот остановлен")
+    except Exception as e:
+        logger.error(f"Неожиданная ошибка: {e}")
